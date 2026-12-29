@@ -129,6 +129,13 @@ class RepoCtlTests(unittest.TestCase):
                 fh.write(" " * (repo_ctl.MAX_CONFIG_BYTES + 10))
             self.assertEqual(repo_ctl.load_config(real_cfg, allowed_dir=tmp), [])
 
+            # Reject non-regular FIFO without blocking
+            fifo_cfg = os.path.join(tmp, "repo-pulse.json")
+            os.unlink(real_cfg)
+            os.mkfifo(fifo_cfg)
+            self.assertEqual(repo_ctl.load_config(fifo_cfg, allowed_dir=tmp), [])
+            os.unlink(fifo_cfg)
+
             # Atomic save sets 0600 permissions
             repo_ctl.save_config(["/tmp/a"], real_cfg, allowed_dir=tmp)
             mode = stat.S_IMODE(os.stat(real_cfg).st_mode)
@@ -145,15 +152,28 @@ class RepoCtlTests(unittest.TestCase):
             expired = repo_ctl.discover_repos(roots=(tmp,), deadline=time.monotonic() - 1.0)
             self.assertEqual(expired, [])
 
-    def test_run_git_bounded_truncates_large_output(self):
+    def test_run_git_bounded_marks_overflow_and_does_not_succeed(self):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "-C", tmp, "init", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
             for i in range(25):
                 with open(os.path.join(tmp, f"file_{i:02d}_with_long_name.txt"), "w", encoding="utf-8") as fh:
                     fh.write("x\n")
-            rc, out = repo_ctl.run_git_bounded(tmp, ["status", "--porcelain=v2", "--branch"], max_bytes=120)
-            self.assertEqual(rc, 0)
+            rc, out, truncated = repo_ctl.run_git_bounded(
+                tmp, ["status", "--porcelain=v2", "--branch"], max_bytes=120
+            )
+            self.assertIsNone(rc)
+            self.assertTrue(truncated)
             self.assertLessEqual(len(out.encode("utf-8")), 120)
+            # Even if a toplevel path exceeds max_bytes, it must fail closed
+            long_dir = os.path.join(tmp, "a" * 80, "b" * 80)
+            os.makedirs(long_dir)
+            subprocess.run(["git", "-C", long_dir, "init", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
+            old_max = repo_ctl.MAX_SMALL_GIT_BYTES
+            try:
+                repo_ctl.MAX_SMALL_GIT_BYTES = 32
+                self.assertIsNone(repo_ctl.resolve_git_toplevel(long_dir))
+            finally:
+                repo_ctl.MAX_SMALL_GIT_BYTES = old_max
 
     def test_cmd_scan_respects_overall_deadline(self):
         with tempfile.TemporaryDirectory() as tmp:

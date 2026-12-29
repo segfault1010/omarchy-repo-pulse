@@ -83,7 +83,8 @@ def load_config(config_path=CONFIG_PATH, allowed_dir=None):
     target = _validate_managed_config_path(config_path, allowed_dir=allowed_dir)
     if not target:
         return []
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
     try:
         fd = os.open(target, flags)
     except FileNotFoundError:
@@ -91,18 +92,31 @@ def load_config(config_path=CONFIG_PATH, allowed_dir=None):
     except OSError:
         return []
 
+    chunks = []
+    total = 0
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
             return []
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            raw = fh.read(MAX_CONFIG_BYTES + 1)
+        while total <= MAX_CONFIG_BYTES:
+            chunk = os.read(fd, (MAX_CONFIG_BYTES + 1) - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
     except OSError:
         return []
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    if len(raw.encode("utf-8", errors="replace")) > MAX_CONFIG_BYTES:
+    if total > MAX_CONFIG_BYTES:
         return []
 
+    raw = b"".join(chunks).decode("utf-8", errors="replace")
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -154,8 +168,27 @@ def save_config(repos, config_path=CONFIG_PATH, allowed_dir=None):
                 pass
 
 
+def _terminate_and_reap(proc, wait_sec=0.3):
+    """Terminate/kill a child process and reap it with bounded waits."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=wait_sec)
+                return
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        proc.wait(timeout=wait_sec)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def run_git_bounded(repo_dir, git_args, *, timeout_sec=PER_CMD_TIMEOUT_SEC, max_bytes=MAX_STATUS_BYTES):
-    """Run git with passive-safe flags, bounded stdout buffering, and a hard timeout."""
+    """Run git with passive-safe flags, bounded stdout buffering, and bounded cleanup.
+
+    Returns (returncode, text, truncated). On timeout, error, or output overflow,
+    returncode is None and truncated indicates whether output hit max_bytes.
+    """
     cmd = ["git", "-C", repo_dir, *SAFE_GIT_ARGS, *git_args]
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -169,7 +202,7 @@ def run_git_bounded(repo_dir, git_args, *, timeout_sec=PER_CMD_TIMEOUT_SEC, max_
             env=env,
         )
     except OSError:
-        return None, ""
+        return None, "", False
 
     chunks = []
     total = 0
@@ -182,14 +215,12 @@ def run_git_bounded(repo_dir, git_args, *, timeout_sec=PER_CMD_TIMEOUT_SEC, max_
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
-                proc.wait()
-                return None, ""
+                _terminate_and_reap(proc)
+                return None, "", False
             events = sel.select(timeout=remaining)
             if not events:
-                proc.kill()
-                proc.wait()
-                return None, ""
+                _terminate_and_reap(proc)
+                return None, "", False
             chunk = os.read(proc.stdout.fileno(), 4096)
             if not chunk:
                 break
@@ -199,14 +230,15 @@ def run_git_bounded(repo_dir, git_args, *, timeout_sec=PER_CMD_TIMEOUT_SEC, max_
                 total += min(len(chunk), space)
             if len(chunk) > space or total >= max_bytes:
                 truncated = True
-                proc.terminate()
+                _terminate_and_reap(proc)
                 break
+        if truncated:
+            return None, b"".join(chunks).decode("utf-8", errors="replace"), True
         remaining = max(0.05, deadline - time.monotonic())
         returncode = proc.wait(timeout=remaining)
     except (OSError, subprocess.SubprocessError):
-        proc.kill()
-        proc.wait()
-        return None, ""
+        _terminate_and_reap(proc)
+        return None, "", False
     finally:
         sel.close()
         if proc.stdout:
@@ -216,9 +248,7 @@ def run_git_bounded(repo_dir, git_args, *, timeout_sec=PER_CMD_TIMEOUT_SEC, max_
                 pass
 
     text = b"".join(chunks).decode("utf-8", errors="replace")
-    if truncated:
-        return 0, text
-    return returncode, text
+    return returncode, text, False
 
 
 def resolve_git_toplevel(raw_path, deadline=None):
@@ -228,13 +258,13 @@ def resolve_git_toplevel(raw_path, deadline=None):
     budget = PER_CMD_TIMEOUT_SEC
     if deadline is not None:
         budget = min(budget, max(0.05, deadline - time.monotonic()))
-    rc, out = run_git_bounded(
+    rc, out, truncated = run_git_bounded(
         expanded,
         ["rev-parse", "--show-toplevel"],
         timeout_sec=budget,
         max_bytes=MAX_SMALL_GIT_BYTES,
     )
-    if rc != 0:
+    if truncated or rc != 0:
         return None
     top = out.strip()
     if not top or not os.path.isdir(top):
@@ -354,13 +384,13 @@ def inspect_repo(repo_path, deadline=None):
     budget = PER_CMD_TIMEOUT_SEC
     if deadline is not None:
         budget = min(budget, max(0.05, deadline - time.monotonic()))
-    rc, status_out = run_git_bounded(
+    rc, status_out, truncated = run_git_bounded(
         real,
         ["status", "--porcelain=v2", "--branch"],
         timeout_sec=budget,
         max_bytes=MAX_STATUS_BYTES,
     )
-    if rc != 0:
+    if truncated or rc != 0:
         return None
 
     info = parse_porcelain_v2(status_out)
@@ -370,13 +400,13 @@ def inspect_repo(repo_path, deadline=None):
         stash_budget = PER_CMD_TIMEOUT_SEC
         if deadline is not None:
             stash_budget = min(stash_budget, max(0.05, deadline - time.monotonic()))
-        s_rc, s_out = run_git_bounded(
+        s_rc, s_out, s_trunc = run_git_bounded(
             real,
             ["rev-list", "--walk-reflogs", "--count", "refs/stash"],
             timeout_sec=stash_budget,
             max_bytes=MAX_SMALL_GIT_BYTES,
         )
-        if s_rc == 0:
+        if not s_trunc and s_rc == 0:
             try:
                 stashes = max(0, int(s_out.strip() or "0"))
             except ValueError:
