@@ -2,8 +2,10 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -45,7 +47,7 @@ class RepoCtlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = os.path.join(tmp, "sample-repo")
             cfg_path = os.path.join(tmp, "repo-pulse.json")
-            repo_ctl.save_config([], cfg_path)
+            repo_ctl.save_config([], cfg_path, allowed_dir=tmp)
             os.makedirs(repo_dir)
             subprocess.run(["git", "-C", repo_dir, "init", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
             with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
@@ -53,21 +55,19 @@ class RepoCtlTests(unittest.TestCase):
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = repo_ctl.cmd_add(repo_dir, config_path=cfg_path)
+                code = repo_ctl.cmd_add(repo_dir, config_path=cfg_path, allowed_dir=tmp)
             self.assertEqual(code, 0)
             self.assertTrue(json.loads(buf.getvalue())["ok"])
 
-            # Duplicate add returns already_watched
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = repo_ctl.cmd_add(repo_dir, config_path=cfg_path)
+                code = repo_ctl.cmd_add(repo_dir, config_path=cfg_path, allowed_dir=tmp)
             self.assertEqual(code, 3)
             self.assertEqual(json.loads(buf.getvalue())["reason"], "already_watched")
 
-            # Scan reads dirty untracked file
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = repo_ctl.cmd_scan(config_path=cfg_path)
+                code = repo_ctl.cmd_scan(config_path=cfg_path, allowed_dir=tmp)
             self.assertEqual(code, 0)
             scan_data = json.loads(buf.getvalue())
             self.assertTrue(scan_data["ok"])
@@ -75,22 +75,97 @@ class RepoCtlTests(unittest.TestCase):
             self.assertEqual(scan_data["repos"][0]["untracked"], 1)
             self.assertEqual(scan_data["repos"][0]["branch"], "main")
 
-            # Remove clears config entry
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = repo_ctl.cmd_remove(repo_dir, config_path=cfg_path)
+                code = repo_ctl.cmd_remove(repo_dir, config_path=cfg_path, allowed_dir=tmp)
             self.assertEqual(code, 0)
-            self.assertEqual(repo_ctl.load_config(cfg_path), [])
+            self.assertEqual(repo_ctl.load_config(cfg_path, allowed_dir=tmp), [])
 
     def test_add_rejects_non_git_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = os.path.join(tmp, "repo-pulse.json")
             buf = io.StringIO()
             with redirect_stdout(buf):
-                code = repo_ctl.cmd_add(tmp, config_path=cfg_path)
+                code = repo_ctl.cmd_add(tmp, config_path=cfg_path, allowed_dir=tmp)
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(buf.getvalue())["reason"], "not_a_repo")
             self.assertFalse(os.path.exists(cfg_path))
+
+    def test_passive_scan_disables_repo_fsmonitor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = os.path.join(tmp, "fsmon-repo")
+            marker = os.path.join(tmp, "fsmonitor-ran")
+            os.makedirs(repo_dir)
+            subprocess.run(["git", "-C", repo_dir, "init", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(
+                ["git", "-C", repo_dir, "config", "core.fsmonitor", f"touch {marker}"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            info = repo_ctl.inspect_repo(repo_dir)
+            self.assertIsNotNone(info)
+            self.assertFalse(os.path.exists(marker), "core.fsmonitor must never run during passive scan")
+
+    def test_config_rejects_symlinks_oversize_and_unmanaged_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "outside.json")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write('{"repos": ["/tmp"]}\n')
+            link_cfg = os.path.join(tmp, "repo-pulse.json")
+            os.symlink(target, link_cfg)
+
+            self.assertEqual(repo_ctl.load_config(link_cfg, allowed_dir=tmp), [])
+            with self.assertRaises(ValueError):
+                repo_ctl.save_config(["/tmp"], link_cfg, allowed_dir=tmp)
+
+            # Reject unmanaged filename / directory
+            with self.assertRaises(ValueError):
+                repo_ctl.save_config(["/tmp"], os.path.join(tmp, "other.json"), allowed_dir=tmp)
+
+            # Reject oversized config file
+            real_cfg = os.path.join(tmp, "repo-pulse.json")
+            os.unlink(link_cfg)
+            with open(real_cfg, "w", encoding="utf-8") as fh:
+                fh.write(" " * (repo_ctl.MAX_CONFIG_BYTES + 10))
+            self.assertEqual(repo_ctl.load_config(real_cfg, allowed_dir=tmp), [])
+
+            # Atomic save sets 0600 permissions
+            repo_ctl.save_config(["/tmp/a"], real_cfg, allowed_dir=tmp)
+            mode = stat.S_IMODE(os.stat(real_cfg).st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_discover_repos_bounds_entries_and_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(10):
+                d = os.path.join(tmp, f"r{i:02d}")
+                os.makedirs(os.path.join(d, ".git"))
+            bounded = repo_ctl.discover_repos(roots=(tmp,), max_repos=10, max_entries_per_root=3)
+            self.assertLessEqual(len(bounded), 3)
+
+            expired = repo_ctl.discover_repos(roots=(tmp,), deadline=time.monotonic() - 1.0)
+            self.assertEqual(expired, [])
+
+    def test_run_git_bounded_truncates_large_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "-C", tmp, "init", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
+            for i in range(25):
+                with open(os.path.join(tmp, f"file_{i:02d}_with_long_name.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("x\n")
+            rc, out = repo_ctl.run_git_bounded(tmp, ["status", "--porcelain=v2", "--branch"], max_bytes=120)
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(len(out.encode("utf-8")), 120)
+
+    def test_cmd_scan_respects_overall_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "repo-pulse.json")
+            repo_ctl.save_config(["/nonexistent/a", "/nonexistent/b"], cfg_path, allowed_dir=tmp)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = repo_ctl.cmd_scan(config_path=cfg_path, allowed_dir=tmp, scan_timeout_sec=0.0)
+            self.assertEqual(code, 0)
+            data = json.loads(buf.getvalue())
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["partial"])
 
 
 if __name__ == "__main__":
