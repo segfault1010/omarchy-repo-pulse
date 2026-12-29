@@ -1,0 +1,40 @@
+{
+  "widget.tooltip.clean": "Repo Pulse — all watched repos clean",
+  "widget.tooltip.dirty": {
+    "one": "Repo Pulse — %1 repo with uncommitted changes",
+    "other": "Repo Pulse — %1 repos with uncommitted changes"
+  },
+  "panel.title": "Repo Pulse",
+  "panel.subtitle": {
+    "one": "%1 repository",
+    "other": "%1 repositories"
+  },
+  "panel.filter.dirty": "Dirty",
+  "panel.filter.all": "All",
+  "panel.filter.placeholder": "Filter repos or branches...",
+  "panel.add.toggle": "Add repo",
+  "panel.add.placeholder": "Path to git repo (e.g. ~/Work/project)",
+  "panel.add.confirm": "Add",
+  "panel.action.refresh": "Refresh",
+  "panel.action.terminal": "Open in terminal",
+  "panel.action.folder": "Open folder",
+  "panel.action.remove": "Stop watching",
+  "panel.state.clean": "clean",
+  "panel.state.staged": "%1S",
+  "panel.state.modified": "%1M",
+  "panel.state.untracked": "%1?",
+  "panel.state.stash": {
+    "one": "%1 stash",
+    "other": "%1 stashes"
+  },
+  "panel.empty.all": "No Git repositories watched",
+  "panel.empty.dirty": "All watched repositories are clean",
+  "panel.empty.hint": "Click + to add a local repository path",
+  "panel.status.added": "Added %1",
+  "panel.status.removed": "Removed %1",
+  "panel.status.openedTerminal": "Opened terminal in %1",
+  "panel.status.openedFolder": "Opened folder %1",
+  "panel.status.notARepo": "Path is not a valid Git repository",
+  "panel.status.alreadyWatched": "Repository is already watched",
+  "panel.status.error": "Could not scan Git repositories"
+}

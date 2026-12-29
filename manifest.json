@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "dharmendra.repo-pulse",
+  "name": "Repo Pulse",
+  "version": "1.0.0",
+  "author": "dharmendra",
+  "description": "Monitor local Git repositories from your bar: branch, dirty files, ahead/behind counts, stashes, and quick terminal/folder launch",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Repo Pulse",
+    "description": "Track local Git repos, branches, dirty state, ahead/behind counts, and open in terminal",
+    "category": "Development",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "license": "MIT"
+}
